@@ -463,7 +463,8 @@ test "attribute, comment, CDATA, PI, and XML declaration errors" {
     try std.testing.expectError(error.InvalidXmlDeclaration, drainAll(a, "<?xml version=\"2.0\"?><r/>", .{}));
     try std.testing.expectError(error.InvalidXmlDeclaration, drainAll(a, "<?xml version=\"1.0\" standalone=\"maybe\"?><r/>", .{}));
     try std.testing.expectError(error.InvalidXmlDeclaration, drainAll(a, "<r><?xml version=\"1.0\"?></r>", .{}));
-    try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r/>", .{}));
+    try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, "<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><r/>", .{}));
+    try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, "<?xml version=\"1.0\" encoding=\"Windows-1252\"?><r/>", .{}));
     try std.testing.expectError(error.UnterminatedProcessingInstruction, drainAll(a, "<?pi open<r/>", .{}));
     try std.testing.expectError(error.InvalidProcessingInstruction, drainAll(a, "<?pi:ns data?><r/>", .{}));
     try std.testing.expectError(error.InvalidProcessingInstruction, drainAll(a, "<?xml:ns data?><r/>", .{}));
@@ -634,4 +635,758 @@ test "explicit FailingAllocator check at every allocation index" {
         break;
     }
     try std.testing.expect(fail_index > 0 and fail_index < 64);
+}
+
+fn encodeUtf16WithBom(
+    allocator: std.mem.Allocator,
+    utf8: []const u8,
+    endian: std.builtin.Endian,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var bom: [2]u8 = undefined;
+    std.mem.writeInt(u16, &bom, 0xFEFF, endian);
+    try out.appendSlice(allocator, &bom);
+
+    var it = (try std.unicode.Utf8View.init(utf8)).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x10000) {
+            var unit: [2]u8 = undefined;
+            std.mem.writeInt(u16, &unit, @intCast(cp), endian);
+            try out.appendSlice(allocator, &unit);
+        } else {
+            const v = cp - 0x10000;
+            const hi: u16 = @intCast(0xD800 | (v >> 10));
+            const lo: u16 = @intCast(0xDC00 | (v & 0x3FF));
+            var pair: [4]u8 = undefined;
+            std.mem.writeInt(u16, pair[0..2], hi, endian);
+            std.mem.writeInt(u16, pair[2..4], lo, endian);
+            try out.appendSlice(allocator, &pair);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn collectText(allocator: std.mem.Allocator, input: []const u8, options: xml.Options) xml.Error![]u8 {
+    var parser = xml.Parser.init(allocator, input, options);
+    defer parser.deinit();
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    while (try parser.next()) |ev| switch (ev) {
+        .text => |chunk| try out.appendSlice(allocator, chunk),
+        else => {},
+    };
+    return out.toOwnedSlice(allocator);
+}
+
+test "US-ASCII and ASCII strict 7-bit enforcement" {
+    const a = std.testing.allocator;
+
+    // Valid pure ASCII with numeric character references > 0x7F.
+    for ([_][]const u8{ "US-ASCII", "us-ascii", "ASCII", "ascii" }) |enc| {
+        const doc = try std.fmt.allocPrint(
+            a,
+            "<?xml version='1.0' encoding='{s}'?><root a='&#x20AC;'>hello &#233; &#x1F600;</root>",
+            .{enc},
+        );
+        defer a.free(doc);
+
+        var parser = xml.Parser.init(a, doc, .{});
+        defer parser.deinit();
+        const start = (try parser.next()).?.start_element;
+        try std.testing.expectEqualStrings("\xE2\x82\xAC", start.attr("a").?);
+        const text = (try parser.next()).?.text;
+        try std.testing.expectEqualStrings("hello \xC3\xA9 \xF0\x9F\x98\x80", text);
+        _ = (try parser.next()).?;
+        try std.testing.expect((try parser.next()) == null);
+        try std.testing.expectEqualStrings(enc, parser.xmlDecl().?.encoding.?);
+    }
+
+    // Raw bytes >= 0x80 rejected everywhere after encoding resolution (even valid UTF-8).
+    const invalid_ascii = [_][]const u8{
+        "<?xml version='1.0' encoding='US-ASCII'?><r>\x80</r>",
+        "<?xml version='1.0' encoding='ASCII'?><r>\xC3\xA9</r>",
+        "<?xml version='1.0' encoding='US-ASCII'?><r a='\xC3\xA9'/>",
+        "<?xml version='1.0' encoding='US-ASCII'?><!-- \x80 --><r/>",
+        "<?xml version='1.0' encoding='US-ASCII'?><r><![CDATA[\x80]]></r>",
+        "<?xml version='1.0' encoding='US-ASCII'?><?pi \x80?><r/>",
+        "<?xml version='1.0' encoding='US-ASCII'?><\xC3\xA9/>",
+        "<?xml version='1.0' encoding='US-ASCII'?><r/>\x80",
+        "<?xml version='1.0' encoding='US-ASCII'?>\x80<r/>",
+        "\xEF\xBB\xBF<?xml version='1.0' encoding='US-ASCII'?><r>\xC3\xA9</r>",
+    };
+    for (invalid_ascii) |doc| {
+        try std.testing.expectError(error.InvalidCharacter, drainAll(a, doc, .{}));
+    }
+
+    // Empty body after US-ASCII declaration.
+    try std.testing.expectError(error.EmptyDocument, drainAll(a, "<?xml version='1.0' encoding='US-ASCII'?>", .{}));
+}
+
+test "ISO-8859-1 built-in encoding support and validation" {
+    const a = std.testing.allocator;
+
+    const doc =
+        "<?xml version=\"1.0\" encoding=\"ISO-8859-1\" standalone=\"no\"?>" ++
+        "<caf\xE9 attr=\"na\xEFve\">\x80\xA3\xE9\xFF &amp; &#x20AC;</caf\xE9>";
+
+    var parser = xml.Parser.init(a, doc, .{});
+    defer parser.deinit();
+
+    const start = (try parser.next()).?.start_element;
+    try std.testing.expectEqualStrings("caf\xC3\xA9", start.local_name);
+    try std.testing.expectEqualStrings("na\xC3\xAFve", start.attr("attr").?);
+    const text = (try parser.next()).?.text;
+    try std.testing.expectEqualStrings("\xC2\x80\xC2\xA3\xC3\xA9\xC3\xBF & \xE2\x82\xAC", text);
+    const end = (try parser.next()).?.end_element;
+    try std.testing.expectEqualStrings("caf\xC3\xA9", end.local_name);
+    try std.testing.expect((try parser.next()) == null);
+
+    // xmlDecl slices remain valid for Parser lifetime.
+    const decl = parser.xmlDecl().?;
+    try std.testing.expectEqualStrings("1.0", decl.version);
+    try std.testing.expectEqualStrings("ISO-8859-1", decl.encoding.?);
+    try std.testing.expectEqual(false, decl.standalone.?);
+
+    // Case-insensitive encoding name.
+    const lower = try collectText(a, "<?xml version='1.0' encoding='iso-8859-1'?><r>\xE9</r>", .{});
+    defer a.free(lower);
+    try std.testing.expectEqualStrings("\xC3\xA9", lower);
+
+    // Reject NUL, illegal XML 1.0 control bytes, DOCTYPE, ENTITY, and empty body.
+    try std.testing.expectError(error.NullByte, drainAll(a, "<?xml version='1.0' encoding='ISO-8859-1'?><r>\x00</r>", .{}));
+    try std.testing.expectError(error.InvalidCharacter, drainAll(a, "<?xml version='1.0' encoding='ISO-8859-1'?><r>\x01</r>", .{}));
+    try std.testing.expectError(error.InvalidCharacter, drainAll(a, "<?xml version='1.0' encoding='ISO-8859-1'?><r>\x0B</r>", .{}));
+    try std.testing.expectError(error.InvalidCharacter, drainAll(a, "<?xml version='1.0' encoding='ISO-8859-1'?><r>\x1F</r>", .{}));
+    try std.testing.expectError(error.DoctypeNotAllowed, drainAll(a, "<?xml version='1.0' encoding='ISO-8859-1'?><!DOCTYPE r><r/>", .{}));
+    try std.testing.expectError(error.EntityDeclarationNotAllowed, drainAll(a, "<?xml version='1.0' encoding='ISO-8859-1'?><!ENTITY a 'b'><r/>", .{}));
+    try std.testing.expectError(error.EmptyDocument, drainAll(a, "<?xml version='1.0' encoding='ISO-8859-1'?>", .{}));
+
+    // max_input_bytes bounds expanded UTF-8 output (raw len 100 <= 100, transcoded rest 107 > 100).
+    const expanded = "<?xml version='1.0' encoding='ISO-8859-1'?><r>" ++ @as([50]u8, @splat(0xE9)) ++ "</r>";
+    try std.testing.expectEqual(@as(usize, 100), expanded.len);
+    try std.testing.expectError(error.InputTooLarge, drainAll(a, expanded, .{ .max_input_bytes = 100 }));
+    _ = try drainAll(a, expanded, .{ .max_input_bytes = 107 });
+}
+
+test "UTF-16LE and UTF-16BE with BOM, surrogate pairs, declaration validation, and errors" {
+    const a = std.testing.allocator;
+
+    const endians = [_]std.builtin.Endian{ .little, .big };
+    for (endians) |endian| {
+        const matching_enc = if (endian == .little) "UTF-16LE" else "UTF-16BE";
+        const wrong_enc = if (endian == .little) "UTF-16BE" else "UTF-16LE";
+
+        // 1. Valid XML with explicit UTF-16 declaration, BMP, and supplementary surrogate pairs.
+        const utf8_doc =
+            "<?xml version=\"1.0\" encoding=\"UTF-16\" standalone=\"yes\"?>" ++
+            "<r a=\"caf\xC3\xA9\">hello \xE2\x82\xAC \xF0\x90\x80\x80 \xF0\x9F\x98\x80 \xF4\x8F\xBF\xBF &amp;</r>";
+        const encoded = try encodeUtf16WithBom(a, utf8_doc, endian);
+        defer a.free(encoded);
+
+        var parser = xml.Parser.init(a, encoded, .{});
+        defer parser.deinit();
+
+        const start = (try parser.next()).?.start_element;
+        try std.testing.expectEqualStrings("caf\xC3\xA9", start.attr("a").?);
+        const text = (try parser.next()).?.text;
+        try std.testing.expectEqualStrings("hello \xE2\x82\xAC \xF0\x90\x80\x80 \xF0\x9F\x98\x80 \xF4\x8F\xBF\xBF &", text);
+        _ = (try parser.next()).?;
+        try std.testing.expect((try parser.next()) == null);
+        const decl = parser.xmlDecl().?;
+        try std.testing.expectEqualStrings("1.0", decl.version);
+        try std.testing.expectEqualStrings("UTF-16", decl.encoding.?);
+        try std.testing.expectEqual(true, decl.standalone.?);
+
+        // 2. Explicit matching UTF-16LE / UTF-16BE declaration.
+        const matching_utf8 = try std.fmt.allocPrint(a, "<?xml version='1.0' encoding='{s}'?><ok>yes</ok>", .{matching_enc});
+        defer a.free(matching_utf8);
+        const matching_buf = try encodeUtf16WithBom(a, matching_utf8, endian);
+        defer a.free(matching_buf);
+        const matching_text = try collectText(a, matching_buf, .{});
+        defer a.free(matching_text);
+        try std.testing.expectEqualStrings("yes", matching_text);
+
+        // 3. No XML declaration and XML declaration without encoding attribute both succeed.
+        const no_decl = try encodeUtf16WithBom(a, "<r>plain</r>", endian);
+        defer a.free(no_decl);
+        const no_decl_text = try collectText(a, no_decl, .{});
+        defer a.free(no_decl_text);
+        try std.testing.expectEqualStrings("plain", no_decl_text);
+
+        const no_enc_decl = try encodeUtf16WithBom(a, "<?xml version='1.0'?><r>ok</r>", endian);
+        defer a.free(no_enc_decl);
+        const no_enc_text = try collectText(a, no_enc_decl, .{});
+        defer a.free(no_enc_text);
+        try std.testing.expectEqualStrings("ok", no_enc_text);
+
+        // 4. Conflicting encoding declarations must fail with error.UnsupportedEncoding.
+        for ([_][]const u8{ wrong_enc, "UTF-8", "US-ASCII", "ISO-8859-1", "windows-1252" }) |bad_enc| {
+            const conflict_utf8 = try std.fmt.allocPrint(a, "<?xml version='1.0' encoding='{s}'?><r/>", .{bad_enc});
+            defer a.free(conflict_utf8);
+            const conflict_buf = try encodeUtf16WithBom(a, conflict_utf8, endian);
+            defer a.free(conflict_buf);
+            try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, conflict_buf, .{}));
+        }
+
+        // 5. DOCTYPE and ENTITY rejection works on transcoded UTF-16.
+        const dtd = try encodeUtf16WithBom(a, "<?xml version='1.0' encoding='UTF-16'?><!DOCTYPE r><r/>", endian);
+        defer a.free(dtd);
+        try std.testing.expectError(error.DoctypeNotAllowed, drainAll(a, dtd, .{}));
+
+        const ent = try encodeUtf16WithBom(a, "<!ENTITY a 'b'><r/>", endian);
+        defer a.free(ent);
+        try std.testing.expectError(error.EntityDeclarationNotAllowed, drainAll(a, ent, .{}));
+
+        // 6. Odd trailing byte rejected.
+        var odd = try a.alloc(u8, no_decl.len + 1);
+        defer a.free(odd);
+        @memcpy(odd[0..no_decl.len], no_decl);
+        odd[no_decl.len] = 0x20;
+        try std.testing.expectError(error.InvalidCharacter, drainAll(a, odd, .{}));
+
+        // 7. BOM alone -> EmptyDocument.
+        var bom_only: [2]u8 = undefined;
+        std.mem.writeInt(u16, &bom_only, 0xFEFF, endian);
+        try std.testing.expectError(error.EmptyDocument, drainAll(a, &bom_only, .{}));
+
+        // 8. U+0000 -> NullByte.
+        var with_nul: [4]u8 = undefined;
+        std.mem.writeInt(u16, with_nul[0..2], 0xFEFF, endian);
+        std.mem.writeInt(u16, with_nul[2..4], 0x0000, endian);
+        try std.testing.expectError(error.NullByte, drainAll(a, &with_nul, .{}));
+
+        // 9. Illegal XML 1.0 Chars and unpaired surrogates -> InvalidCharacter.
+        const bad_units = [_][]const u16{
+            &.{ 0xFEFF, 0x0001 },
+            &.{ 0xFEFF, 0x001F },
+            &.{ 0xFEFF, 0xFFFE },
+            &.{ 0xFEFF, 0xFFFF },
+            &.{ 0xFEFF, 0xD800 }, // lone high surrogate at EOF
+            &.{ 0xFEFF, 0xD800, 0x0041 }, // high surrogate followed by non-low
+            &.{ 0xFEFF, 0xDC00 }, // lone low surrogate
+            &.{ 0xFEFF, 0xDFFF, 0xD800 }, // reversed surrogates
+        };
+        for (bad_units) |units| {
+            const raw = try a.alloc(u8, units.len * 2);
+            defer a.free(raw);
+            for (units, 0..) |u, idx| {
+                std.mem.writeInt(u16, raw[idx * 2 ..][0..2], u, endian);
+            }
+            try std.testing.expectError(error.InvalidCharacter, drainAll(a, raw, .{}));
+        }
+
+        // 10. max_input_bytes bounds expanded UTF-8 output (e.g. U+20AC expands 2 -> 3 bytes).
+        const euro_utf8 = "<r>" ++ ("\xE2\x82\xAC" ++ "\xE2\x82\xAC" ++ "\xE2\x82\xAC" ++ "\xE2\x82\xAC" ++ "\xE2\x82\xAC" ++
+            "\xE2\x82\xAC" ++ "\xE2\x82\xAC" ++ "\xE2\x82\xAC" ++ "\xE2\x82\xAC" ++ "\xE2\x82\xAC") ++ "</r>";
+        const euro_doc = try encodeUtf16WithBom(a, euro_utf8, endian);
+        defer a.free(euro_doc);
+        // Raw length is 2 + (3 + 10 + 4) * 2 = 36; UTF-8 length is 3 + 30 + 4 = 37.
+        try std.testing.expectEqual(@as(usize, 36), euro_doc.len);
+        try std.testing.expectError(error.InputTooLarge, drainAll(a, euro_doc, .{ .max_input_bytes = 36 }));
+        _ = try drainAll(a, euro_doc, .{ .max_input_bytes = 37 });
+    }
+
+    // 8-bit input without UTF-16 BOM declaring UTF-16* must fail with error.UnsupportedEncoding.
+    for ([_][]const u8{ "UTF-16", "utf-16", "UTF-16LE", "UTF-16BE" }) |enc| {
+        const doc = try std.fmt.allocPrint(a, "<?xml version='1.0' encoding='{s}'?><r/>", .{enc});
+        defer a.free(doc);
+        try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, doc, .{}));
+    }
+    try std.testing.expectError(
+        error.UnsupportedEncoding,
+        drainAll(a, "\xEF\xBB\xBF<?xml version='1.0' encoding='UTF-16'?><r/>", .{}),
+    );
+}
+
+fn makeSyntheticSingleByteMap() [256]i32 {
+    var map: [256]i32 = undefined;
+    for (0..128) |i| map[i] = @intCast(i);
+    for (128..256) |i| map[i] = @intCast(i);
+    map[0x7E] = -1; // '~' unmapped (allowed since '~' is not XML syntax ASCII)
+    map[0x80] = 0x20AC; // Euro sign
+    map[0x81] = -1; // unmapped byte
+    map[0x82] = 0x0000; // NUL codepoint (invalid XML char)
+    map[0x83] = 0xD800; // surrogate (invalid XML char)
+    map[0x84] = 0xFFFE; // non-character (invalid XML char)
+    map[0x85] = 0x110000; // out of Unicode range
+    map[0x86] = 0x0007; // illegal control char
+    map[0x90] = 0x041F; // Cyrillic Pe
+    map[0x91] = 0x0440; // Cyrillic er
+    return map;
+}
+
+const synthetic_map = makeSyntheticSingleByteMap();
+
+const incompatible_lt_map = blk: {
+    var map = makeSyntheticSingleByteMap();
+    map['<'] = 'X';
+    break :blk map;
+};
+
+const incompatible_high_smuggle_map = blk: {
+    var map = makeSyntheticSingleByteMap();
+    map[0xA0] = '<';
+    break :blk map;
+};
+
+const incompatible_low_smuggle_map = blk: {
+    var map = makeSyntheticSingleByteMap();
+    map['~'] = '<';
+    break :blk map;
+};
+
+const ResolverCtx = struct {
+    calls: usize = 0,
+    last_name: []const u8 = "",
+};
+
+fn testEncodingResolve(ctx_opaque: ?*const anyopaque, encoding_name: []const u8) xml.EncodingResolution {
+    if (ctx_opaque) |ptr| {
+        const ctx: *ResolverCtx = @ptrCast(@alignCast(@constCast(ptr)));
+        ctx.calls += 1;
+        ctx.last_name = encoding_name;
+    }
+    if (std.ascii.eqlIgnoreCase(encoding_name, "x-synthetic")) {
+        return .{ .single_byte = &synthetic_map };
+    }
+    if (std.ascii.eqlIgnoreCase(encoding_name, "x-bad-lt")) {
+        return .{ .single_byte = &incompatible_lt_map };
+    }
+    if (std.ascii.eqlIgnoreCase(encoding_name, "x-bad-high")) {
+        return .{ .single_byte = &incompatible_high_smuggle_map };
+    }
+    if (std.ascii.eqlIgnoreCase(encoding_name, "x-bad-low")) {
+        return .{ .single_byte = &incompatible_low_smuggle_map };
+    }
+    if (std.ascii.eqlIgnoreCase(encoding_name, "x-multibyte")) {
+        return .unsupported;
+    }
+    return .unknown;
+}
+
+test "pluggable EncodingResolver: custom single-byte, unknown, unsupported, and ASCII-compatibility" {
+    const a = std.testing.allocator;
+
+    var ctx: ResolverCtx = .{};
+    const opts: xml.Options = .{
+        .encoding_resolver = .{
+            .context = &ctx,
+            .resolve = testEncodingResolve,
+        },
+    };
+
+    // Valid custom single-byte encoding with context verification.
+    const doc = "<?xml version='1.0' encoding='X-Synthetic'?><r a='\x80'>\x90\x91 \x80 \xE9</r>";
+    var parser = xml.Parser.init(a, doc, opts);
+    defer parser.deinit();
+
+    const start = (try parser.next()).?.start_element;
+    try std.testing.expectEqualStrings("\xE2\x82\xAC", start.attr("a").?);
+    const text = (try parser.next()).?.text;
+    try std.testing.expectEqualStrings("\xD0\x9F\xD1\x80 \xE2\x82\xAC \xC3\xA9", text);
+    _ = (try parser.next()).?;
+    try std.testing.expect((try parser.next()) == null);
+    try std.testing.expectEqual(@as(usize, 1), ctx.calls);
+    try std.testing.expectEqualStrings("X-Synthetic", ctx.last_name);
+    try std.testing.expectEqualStrings("X-Synthetic", parser.xmlDecl().?.encoding.?);
+
+    // Without encoding_resolver, custom encoding returns UnsupportedEncoding.
+    try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, doc, .{}));
+
+    // Built-in encodings do NOT invoke the custom resolver (even UTF-16 conflict without BOM).
+    ctx.calls = 0;
+    _ = try drainAll(a, "<?xml version='1.0' encoding='UTF-8'?><r/>", opts);
+    _ = try drainAll(a, "<?xml version='1.0' encoding='US-ASCII'?><r/>", opts);
+    _ = try drainAll(a, "<?xml version='1.0' encoding='ISO-8859-1'?><r/>", opts);
+    try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, "<?xml version='1.0' encoding='UTF-16'?><r/>", opts));
+    try std.testing.expectEqual(@as(usize, 0), ctx.calls);
+
+    // Invalid XMLDecl syntax fails BEFORE invoking resolver.
+    try std.testing.expectError(
+        error.InvalidXmlDeclaration,
+        drainAll(a, "<?xml version='1.0' encoding='not-a-codec' extra='1'?><r/>", opts),
+    );
+    try std.testing.expectError(
+        error.InvalidXmlDeclaration,
+        drainAll(a, "<?xml version='1.0' encoding='123bad'?><r/>", opts),
+    );
+    try std.testing.expectEqual(@as(usize, 0), ctx.calls);
+
+    // .unknown -> UnknownEncoding, .unsupported -> UnsupportedEncoding.
+    try std.testing.expectError(error.UnknownEncoding, drainAll(a, "<?xml version='1.0' encoding='no-such-enc'?><r/>", opts));
+    try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, "<?xml version='1.0' encoding='x-multibyte'?><r/>", opts));
+
+    // ASCII-incompatible single-byte tables rejected with UnsupportedEncoding.
+    try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, "<?xml version='1.0' encoding='x-bad-lt'?><r/>", opts));
+    try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, "<?xml version='1.0' encoding='x-bad-high'?><r/>", opts));
+    try std.testing.expectError(error.UnsupportedEncoding, drainAll(a, "<?xml version='1.0' encoding='x-bad-low'?><r/>", opts));
+
+    // Unmapped / negative / surrogate / non-XML-Char entries rejected with InvalidCharacter.
+    const bad_bytes = [_][]const u8{
+        "<?xml version='1.0' encoding='x-synthetic'?><r>~</r>",
+        "<?xml version='1.0' encoding='x-synthetic'?><r>\x81</r>",
+        "<?xml version='1.0' encoding='x-synthetic'?><r>\x82</r>",
+        "<?xml version='1.0' encoding='x-synthetic'?><r>\x83</r>",
+        "<?xml version='1.0' encoding='x-synthetic'?><r>\x84</r>",
+        "<?xml version='1.0' encoding='x-synthetic'?><r>\x85</r>",
+        "<?xml version='1.0' encoding='x-synthetic'?><r>\x86</r>",
+    };
+    for (bad_bytes) |bad_doc| {
+        try std.testing.expectError(error.InvalidCharacter, drainAll(a, bad_doc, opts));
+    }
+
+    // DOCTYPE/ENTITY rejection and max_input_bytes amplification bound on custom single-byte encoding.
+    try std.testing.expectError(
+        error.DoctypeNotAllowed,
+        drainAll(a, "<?xml version='1.0' encoding='x-synthetic'?><!DOCTYPE r><r/>", opts),
+    );
+    try std.testing.expectError(
+        error.EntityDeclarationNotAllowed,
+        drainAll(a, "<?xml version='1.0' encoding='x-synthetic'?><!ENTITY x 'y'><r/>", opts),
+    );
+    const amp_doc = "<?xml version='1.0' encoding='x-synthetic'?><r>" ++ @as([25]u8, @splat(0x80)) ++ "</r>";
+    // Raw length is 44 + 3 + 25 + 4 = 76; transcoded rest is 3 + 75 + 4 = 82 > 80.
+    var amp_opts = opts;
+    amp_opts.max_input_bytes = 80;
+    try std.testing.expectError(error.InputTooLarge, drainAll(a, amp_doc, amp_opts));
+    amp_opts.max_input_bytes = 82;
+    _ = try drainAll(a, amp_doc, amp_opts);
+}
+
+const CancelState = struct {
+    checks: usize = 0,
+    cancel_after: usize = 0,
+    vtable: std.Io.VTable = undefined,
+
+    fn init(cancel_after: usize) CancelState {
+        var s: CancelState = .{
+            .cancel_after = cancel_after,
+            .vtable = std.testing.io.vtable.*,
+        };
+        s.vtable.checkCancel = checkCancelImpl;
+        return s;
+    }
+
+    fn io(self: *CancelState) std.Io {
+        return .{
+            .userdata = self,
+            .vtable = &self.vtable,
+        };
+    }
+
+    fn checkCancelImpl(userdata: ?*anyopaque) std.Io.Cancelable!void {
+        const self: *CancelState = @ptrCast(@alignCast(userdata.?));
+        if (self.checks >= self.cancel_after) return error.Canceled;
+        self.checks += 1;
+    }
+};
+
+test "cooperative cancellation via Options.io during parsing and transcoding" {
+    const a = std.testing.allocator;
+
+    // 1. Non-canceling std.testing.io succeeds normally.
+    _ = try drainAll(a, "<root>hello</root>", .{ .io = std.testing.io });
+
+    // 2. Immediate cancellation (cancel_after = 0) fails closed and is sticky.
+    var immediate = CancelState.init(0);
+    var p = xml.Parser.init(a, "<root>hello</root>", .{ .io = immediate.io() });
+    defer p.deinit();
+    try std.testing.expectError(error.Canceled, p.next());
+    try std.testing.expectError(error.Canceled, p.next());
+
+    // 3. Cancellation mid-parsing inside long text (> 256 iterations).
+    var long_text: std.ArrayList(u8) = .empty;
+    defer long_text.deinit(a);
+    try long_text.appendSlice(a, "<root>");
+    try long_text.appendNTimes(a, 'a', 4096);
+    try long_text.appendSlice(a, "</root>");
+
+    var mid_parse = CancelState.init(2);
+    try std.testing.expectError(error.Canceled, drainAll(a, long_text.items, .{ .io = mid_parse.io() }));
+    try std.testing.expectEqual(@as(usize, 2), mid_parse.checks);
+
+    // 4. Cancellation mid-transcoding for ISO-8859-1 (> 4096 bytes) with zero leaks.
+    var long_latin1: std.ArrayList(u8) = .empty;
+    defer long_latin1.deinit(a);
+    try long_latin1.appendSlice(a, "<?xml version='1.0' encoding='ISO-8859-1'?><root>");
+    try long_latin1.appendNTimes(a, 0xE9, 10000);
+    try long_latin1.appendSlice(a, "</root>");
+
+    var mid_latin1 = CancelState.init(2);
+    try std.testing.expectError(error.Canceled, drainAll(a, long_latin1.items, .{ .io = mid_latin1.io() }));
+    try std.testing.expectEqual(@as(usize, 2), mid_latin1.checks);
+
+    // 5. Cancellation mid-transcoding for UTF-16LE (> 4096 bytes) with zero leaks.
+    const long_utf16 = try encodeUtf16WithBom(a, long_text.items, .little);
+    defer a.free(long_utf16);
+    var mid_utf16 = CancelState.init(2);
+    try std.testing.expectError(error.Canceled, drainAll(a, long_utf16, .{ .io = mid_utf16.io() }));
+    try std.testing.expectEqual(@as(usize, 2), mid_utf16.checks);
+
+    // 6. Cancellation mid-transcoding for custom single-byte encoding (> 4096 bytes).
+    var long_custom: std.ArrayList(u8) = .empty;
+    defer long_custom.deinit(a);
+    try long_custom.appendSlice(a, "<?xml version='1.0' encoding='x-synthetic'?><root>");
+    try long_custom.appendNTimes(a, 0x80, 10000);
+    try long_custom.appendSlice(a, "</root>");
+
+    var mid_custom = CancelState.init(2);
+    try std.testing.expectError(error.Canceled, drainAll(a, long_custom.items, .{
+        .io = mid_custom.io(),
+        .encoding_resolver = .{ .resolve = testEncodingResolve },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), mid_custom.checks);
+
+    // 7. Cancellation mid-validation for US-ASCII (> 4096 bytes).
+    var long_ascii: std.ArrayList(u8) = .empty;
+    defer long_ascii.deinit(a);
+    try long_ascii.appendSlice(a, "<?xml version='1.0' encoding='US-ASCII'?><root>");
+    try long_ascii.appendNTimes(a, 'x', 10000);
+    try long_ascii.appendSlice(a, "</root>");
+
+    var mid_ascii = CancelState.init(2);
+    try std.testing.expectError(error.Canceled, drainAll(a, long_ascii.items, .{ .io = mid_ascii.io() }));
+    try std.testing.expectEqual(@as(usize, 2), mid_ascii.checks);
+}
+
+test "visit helper: pointer/value visitors, optional hooks, void/!void, and error propagation" {
+    const a = std.testing.allocator;
+    const doc = "<ns:root xmlns:ns='urn:t' k='v'><child>hi &amp; bye</child><empty/></ns:root>";
+
+    // 1. Pointer visitor with all 3 fallible hooks.
+    const FullRecorder = struct {
+        allocator: std.mem.Allocator,
+        log: std.ArrayList(u8) = .empty,
+        fail_on: ?enum { start, text, end } = null,
+
+        fn deinit(self: *@This()) void {
+            self.log.deinit(self.allocator);
+        }
+
+        pub fn startElement(self: *@This(), el: xml.Element) !void {
+            if (self.fail_on == .start) return error.StopVisitor;
+            try self.log.append(self.allocator, '<');
+            try self.log.appendSlice(self.allocator, el.local_name);
+            try self.log.append(self.allocator, '>');
+        }
+
+        pub fn text(self: *@This(), chunk: []const u8) !void {
+            if (self.fail_on == .text) return error.StopVisitor;
+            try self.log.appendSlice(self.allocator, chunk);
+        }
+
+        pub fn endElement(self: *@This(), el: xml.EndElement) !void {
+            if (self.fail_on == .end) return error.StopVisitor;
+            try self.log.appendSlice(self.allocator, "</");
+            try self.log.appendSlice(self.allocator, el.local_name);
+            try self.log.append(self.allocator, '>');
+        }
+    };
+
+    var rec: FullRecorder = .{ .allocator = a };
+    defer rec.deinit();
+    try xml.visit(a, doc, .{}, &rec);
+    try std.testing.expectEqualStrings("<root><child>hi & bye</child><empty></empty></root>", rec.log.items);
+
+    // 2. Immediate error propagation from each hook without leaks.
+    inline for (.{ .start, .text, .end }) |stage| {
+        var failing_rec: FullRecorder = .{ .allocator = a, .fail_on = stage };
+        defer failing_rec.deinit();
+        try std.testing.expectError(error.StopVisitor, xml.visit(a, doc, .{}, &failing_rec));
+    }
+
+    // 3. Value visitor with void hooks and partial hooks (only startElement + text).
+    var count: usize = 0;
+    var text_len: usize = 0;
+    const ValueVisitor = struct {
+        count_ptr: *usize,
+        text_len_ptr: *usize,
+
+        pub fn startElement(self: @This(), _: xml.Element) void {
+            self.count_ptr.* += 1;
+        }
+
+        pub fn text(self: @This(), chunk: []const u8) void {
+            self.text_len_ptr.* += chunk.len;
+        }
+    };
+    const vv: ValueVisitor = .{ .count_ptr = &count, .text_len_ptr = &text_len };
+    try xml.visit(a, doc, .{}, vv);
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expectEqual(@as(usize, "hi & bye".len), text_len);
+
+    // 4. Const pointer visitor with only endElement hook.
+    var ends: usize = 0;
+    const ConstEndVisitor = struct {
+        ends_ptr: *usize,
+        pub fn endElement(self: *const @This(), _: xml.EndElement) void {
+            self.ends_ptr.* += 1;
+        }
+    };
+    const cev: ConstEndVisitor = .{ .ends_ptr = &ends };
+    try xml.visit(a, doc, .{}, &cev);
+    try std.testing.expectEqual(@as(usize, 3), ends);
+
+    // 5. Empty visitor acts as pure document validator.
+    try xml.visit(a, doc, .{}, struct {}{});
+    try std.testing.expectError(error.MismatchedEndTag, xml.visit(a, "<a></b>", .{}, struct {}{}));
+}
+
+test "scanTexts and scanTextsWithin semantics" {
+    const a = std.testing.allocator;
+    const soap =
+        "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\">\n" ++
+        "  <soap:Body>\n" ++
+        "    <GetResult>\n" ++
+        "      <QueueID>  \t1717\r\n </QueueID>\n" ++
+        "      <CallComplete>  tr<!-- c -->ue  <Nested>ignored</Nested>tail</CallComplete>\n" ++
+        "      <OnlyAfterChild><Sub>x</Sub>trailing</OnlyAfterChild>\n" ++
+        "      <Empty/>\n" ++
+        "      <Blank>   &#x9;  </Blank>\n" ++
+        "    </GetResult>\n" ++
+        "    <Outside><QueueID>9999</QueueID></Outside>\n" ++
+        "  </soap:Body>\n" ++
+        "</soap:Envelope>\n";
+
+    const all = try xml.scanTexts(
+        a,
+        soap,
+        &.{ "queueid", "CallComplete", "OnlyAfterChild", "Empty", "Blank", "Missing" },
+        .{},
+    );
+    defer all.deinit(a);
+
+    try std.testing.expect(all.items[0].found and all.items[0].occurrences == 2 and !all.items[0].has_children);
+    try std.testing.expectEqualStrings("1717", all.items[0].text);
+
+    try std.testing.expect(all.items[1].found and all.items[1].occurrences == 1 and all.items[1].has_children);
+    try std.testing.expectEqualStrings("true", all.items[1].text);
+
+    try std.testing.expect(all.items[2].found and all.items[2].occurrences == 1 and all.items[2].has_children);
+    try std.testing.expectEqualStrings("", all.items[2].text);
+
+    try std.testing.expect(all.items[3].found and all.items[3].occurrences == 1 and !all.items[3].has_children);
+    try std.testing.expectEqualStrings("", all.items[3].text);
+
+    try std.testing.expect(all.items[4].found and all.items[4].occurrences == 1 and !all.items[4].has_children);
+    try std.testing.expectEqualStrings("", all.items[4].text);
+
+    try std.testing.expect(!all.items[5].found and all.items[5].occurrences == 0 and !all.items[5].has_children);
+    try std.testing.expectEqualStrings("", all.items[5].text);
+
+    // Scoped scan: direct children of GetResult only (case-insensitive scope & names).
+    const scoped = try xml.scanTextsWithin(
+        a,
+        soap,
+        &.{ "QueueID", "CallComplete", "Nested" },
+        "getresult",
+        .{},
+    );
+    defer scoped.deinit(a);
+
+    try std.testing.expect(scoped.items[0].found and scoped.items[0].occurrences == 1 and !scoped.items[0].has_children);
+    try std.testing.expectEqualStrings("1717", scoped.items[0].text);
+    try std.testing.expect(scoped.items[1].found and scoped.items[1].occurrences == 1 and scoped.items[1].has_children);
+    try std.testing.expectEqualStrings("true", scoped.items[1].text);
+    try std.testing.expect(!scoped.items[2].found and scoped.items[2].occurrences == 0);
+
+    // Nested scopes preserve outer scope when inner scope closes.
+    const nested_doc = "<Scope><A>1</A><Scope><B>2</B></Scope><C>3</C><A>4<Sub/></A></Scope>";
+    const nested = try xml.scanTextsWithin(a, nested_doc, &.{ "a", "b", "c" }, "scope", .{});
+    defer nested.deinit(a);
+    try std.testing.expect(nested.items[0].found and nested.items[0].occurrences == 2 and !nested.items[0].has_children);
+    try std.testing.expectEqualStrings("1", nested.items[0].text);
+    try std.testing.expect(nested.items[1].found and nested.items[1].occurrences == 1);
+    try std.testing.expectEqualStrings("2", nested.items[1].text);
+    try std.testing.expect(nested.items[2].found and nested.items[2].occurrences == 1);
+    try std.testing.expectEqualStrings("3", nested.items[2].text);
+
+    // Parent and child both requested simultaneously in scanTexts.
+    const pc = try xml.scanTexts(a, "<Root><Parent>p<Child>c</Child>tail</Parent></Root>", &.{ "Parent", "Child" }, .{});
+    defer pc.deinit(a);
+    try std.testing.expect(pc.items[0].found and pc.items[0].has_children and pc.items[0].occurrences == 1);
+    try std.testing.expectEqualStrings("p", pc.items[0].text);
+    try std.testing.expect(pc.items[1].found and !pc.items[1].has_children and pc.items[1].occurrences == 1);
+    try std.testing.expectEqualStrings("c", pc.items[1].text);
+
+    // Works over UTF-16LE and custom encodings too.
+    const utf16_soap = try encodeUtf16WithBom(a, soap, .little);
+    defer a.free(utf16_soap);
+    const utf16_res = try xml.scanTextsWithin(a, utf16_soap, &.{"QueueID"}, "GetResult", .{ .io = std.testing.io });
+    defer utf16_res.deinit(a);
+    try std.testing.expectEqualStrings("1717", utf16_res.items[0].text);
+
+    // Empty names still validates the document.
+    const empty_names = try xml.scanTexts(a, "<r/>", &.{}, .{});
+    defer empty_names.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), empty_names.items.len);
+    try std.testing.expectError(error.UnclosedElement, xml.scanTexts(a, "<r>", &.{}, .{}));
+
+    // Cancellation propagates through scanTexts.
+    var canceled = CancelState.init(0);
+    try std.testing.expectError(
+        error.Canceled,
+        xml.scanTexts(a, soap, &.{"QueueID"}, .{ .io = canceled.io() }),
+    );
+}
+
+test "OOM safety across transcoding, visit, and scanTextsWithin" {
+    const Case = struct {
+        fn runLatin1(allocator: std.mem.Allocator) !void {
+            const text = try collectText(
+                allocator,
+                "<?xml version='1.0' encoding='ISO-8859-1'?><caf\xE9 a='\xE9'>na\xEFve</caf\xE9>",
+                .{},
+            );
+            defer allocator.free(text);
+            try std.testing.expectEqualStrings("na\xC3\xAFve", text);
+        }
+
+        fn runCustom(allocator: std.mem.Allocator) !void {
+            const text = try collectText(
+                allocator,
+                "<?xml version='1.0' encoding='x-synthetic'?><r a='\x80'>\x90\x91 \x80</r>",
+                .{ .encoding_resolver = .{ .resolve = testEncodingResolve } },
+            );
+            defer allocator.free(text);
+            try std.testing.expectEqualStrings("\xD0\x9F\xD1\x80 \xE2\x82\xAC", text);
+        }
+
+        fn runUtf16(allocator: std.mem.Allocator, utf16_doc: []const u8) !void {
+            const text = try collectText(allocator, utf16_doc, .{});
+            defer allocator.free(text);
+            try std.testing.expectEqualStrings("hi \xE2\x82\xAC \xF0\x9F\x98\x80", text);
+        }
+
+        fn runScan(allocator: std.mem.Allocator) !void {
+            const res = try xml.scanTextsWithin(
+                allocator,
+                "<Env><Res><A> 1&amp;2 </A><B>3</B><Res><C>4</C></Res></Res></Env>",
+                &.{ "A", "B", "C", "D" },
+                "Res",
+                .{},
+            );
+            defer res.deinit(allocator);
+            try std.testing.expectEqualStrings("1&2", res.items[0].text);
+            try std.testing.expectEqualStrings("3", res.items[1].text);
+            try std.testing.expectEqualStrings("4", res.items[2].text);
+            try std.testing.expect(!res.items[3].found);
+        }
+    };
+
+    const utf16_doc = try encodeUtf16WithBom(
+        std.testing.allocator,
+        "<?xml version='1.0' encoding='UTF-16'?><r>hi \xE2\x82\xAC \xF0\x9F\x98\x80</r>",
+        .big,
+    );
+    defer std.testing.allocator.free(utf16_doc);
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.runLatin1, .{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.runCustom, .{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.runUtf16, .{utf16_doc});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.runScan, .{});
 }

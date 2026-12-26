@@ -1,15 +1,19 @@
 //! Bounded, zero-libc, pure-Zig XML 1.0 + Namespaces streaming pull parser.
 const std = @import("std");
 const chars = @import("chars.zig");
+const encoding = @import("encoding.zig");
+
+pub const EncodingResolution = encoding.EncodingResolution;
+pub const EncodingResolver = encoding.EncodingResolver;
 
 /// Reserved URI permanently bound to the `xml` prefix.
 pub const xml_namespace = "http://www.w3.org/XML/1998/namespace";
 /// Reserved URI for the `xmlns` prefix (cannot be explicitly bound).
 pub const xmlns_namespace = "http://www.w3.org/2000/xmlns/";
 
-/// Parser limits and namespace enforcement policy.
+/// Parser limits, encoding resolver, cooperative cancellation, and namespace enforcement policy.
 pub const Options = struct {
-    /// Maximum allowed input size in bytes. Defaults to 8 MiB.
+    /// Maximum allowed input size in bytes (also bounds transcoded UTF-8 output). Defaults to 8 MiB.
     max_input_bytes: usize = 8 * 1024 * 1024,
     /// Maximum allowed element nesting depth (root element has depth 1). Defaults to 64.
     max_depth: usize = 64,
@@ -20,6 +24,11 @@ pub const Options = struct {
     /// Enforce Namespaces in XML 1.0 rules (QName syntax, unbound prefixes,
     /// expanded attribute uniqueness, reserved `xml`/`xmlns` prefixes and URIs).
     strict_namespaces: bool = true,
+    /// Optional pluggable resolver for non-built-in single-byte XML character encodings.
+    /// When `null`, any non-built-in encoding fails with `error.UnsupportedEncoding`.
+    encoding_resolver: ?EncodingResolver = null,
+    /// Optional `std.Io` handle used for periodic cooperative cancellation (`io.checkCancel()`).
+    io: ?std.Io = null,
 };
 
 pub const Error = error{
@@ -33,6 +42,8 @@ pub const Error = error{
     UnsupportedDeclaration,
     InvalidXmlDeclaration,
     UnsupportedEncoding,
+    UnknownEncoding,
+    Canceled,
     InvalidProcessingInstruction,
     UnterminatedProcessingInstruction,
     InvalidComment,
@@ -219,12 +230,22 @@ const State = enum {
     failed,
 };
 
+const BomKind = enum {
+    none,
+    utf8,
+    utf16le,
+    utf16be,
+};
+
 /// Streaming XML 1.0 + Namespaces pull parser.
 pub const Parser = struct {
     allocator: std.mem.Allocator,
     input: []const u8,
+    owned_utf8: ?[]u8 = null,
     options: Options,
     pos: usize = 0,
+    steps: usize = 0,
+    ascii_only: bool = false,
     state: State = .initial,
     last_error: ?Error = null,
     pending_self_close: bool = false,
@@ -242,8 +263,9 @@ pub const Parser = struct {
     attrs: std.ArrayList(Attribute) = .empty,
     ns_decls: std.ArrayList(Namespace) = .empty,
 
-    /// Create a pull parser over a complete UTF-8 XML byte slice.
-    /// Does not allocate; all validation and allocation occurs lazily in `next()`.
+    /// Create a pull parser over a complete XML byte slice (UTF-8, US-ASCII, ISO-8859-1,
+    /// UTF-16LE/BE with BOM, or a custom single-byte encoding resolved via `Options.encoding_resolver`).
+    /// Does not allocate; all validation, transcoding, and allocation occurs lazily in `next()`.
     /// Always pair with `defer parser.deinit()`.
     pub fn init(allocator: std.mem.Allocator, input: []const u8, options: Options) Parser {
         return .{
@@ -255,6 +277,7 @@ pub const Parser = struct {
 
     /// Free all internal parser buffers.
     pub fn deinit(self: *Parser) void {
+        if (self.owned_utf8) |buf| self.allocator.free(buf);
         self.stack.deinit(self.allocator);
         self.ns_bindings.deinit(self.allocator);
         self.ns_bytes.deinit(self.allocator);
@@ -283,7 +306,7 @@ pub const Parser = struct {
         return self.stack.items.len;
     }
 
-    /// Byte offset into the input slice where the parser is currently positioned.
+    /// Byte offset into the active UTF-8 stream (equal to the input byte offset when no transcoding occurred).
     pub fn byteOffset(self: *const Parser) usize {
         return self.pos;
     }
@@ -296,6 +319,29 @@ pub const Parser = struct {
     /// Resolve a namespace prefix (`null` for default namespace) in the current scope.
     pub fn resolveNamespace(self: *const Parser, prefix: ?[]const u8) ?[]const u8 {
         return self.uriSlice(self.resolveNamespaceRef(prefix) orelse return null);
+    }
+
+    inline fn checkCancel(self: *const Parser) Error!void {
+        if (self.options.io) |io| {
+            try io.checkCancel();
+        }
+    }
+
+    inline fn tickCancel(self: *Parser) Error!void {
+        self.steps +%= 1;
+        if ((self.steps & 255) == 0) {
+            try self.checkCancel();
+        }
+    }
+
+    fn decodeChar(self: *const Parser, pos: usize) chars.DecodeError!chars.DecodedChar {
+        if (self.ascii_only and self.input[pos] >= 0x80) return error.InvalidCharacter;
+        return chars.decodeXmlChar(self.input, pos);
+    }
+
+    fn decodeCharSlice(self: *const Parser, slice: []const u8, pos: usize) chars.DecodeError!chars.DecodedChar {
+        if (self.ascii_only and slice[pos] >= 0x80) return error.InvalidCharacter;
+        return chars.decodeXmlChar(slice, pos);
     }
 
     fn nextInner(self: *Parser) Error!?Event {
@@ -319,12 +365,13 @@ pub const Parser = struct {
         }
 
         while (true) {
+            try self.tickCancel();
             switch (self.state) {
                 .prolog => {
-                    _ = self.skipWhitespace();
+                    _ = try self.skipWhitespace();
                     if (self.pos >= self.input.len) return error.EmptyDocument;
                     if (self.input[self.pos] != '<') {
-                        _ = try chars.decodeXmlChar(self.input, self.pos);
+                        _ = try self.decodeChar(self.pos);
                         return error.UnexpectedContent;
                     }
                     if (self.pos + 1 >= self.input.len) return error.UnexpectedEof;
@@ -373,13 +420,13 @@ pub const Parser = struct {
                     }
                 },
                 .epilog => {
-                    _ = self.skipWhitespace();
+                    _ = try self.skipWhitespace();
                     if (self.pos >= self.input.len) {
                         self.state = .done;
                         return null;
                     }
                     if (self.input[self.pos] != '<') {
-                        _ = try chars.decodeXmlChar(self.input, self.pos);
+                        _ = try self.decodeChar(self.pos);
                         return error.TrailingContent;
                     }
                     if (self.pos + 1 >= self.input.len) return error.UnexpectedEof;
@@ -403,14 +450,65 @@ pub const Parser = struct {
     }
 
     fn initDocument(self: *Parser) Error!void {
+        try self.checkCancel();
         if (self.input.len > self.options.max_input_bytes) return error.InputTooLarge;
-        if (std.mem.indexOfScalar(u8, self.input, 0) != null) return error.NullByte;
 
-        // Optional UTF-8 BOM.
-        if (std.mem.startsWith(u8, self.input, "\xEF\xBB\xBF")) {
-            self.pos = 3;
+        var bom: BomKind = .none;
+        if (self.input.len >= 2 and self.input[0] == 0xFF and self.input[1] == 0xFE) {
+            bom = .utf16le;
+        } else if (self.input.len >= 2 and self.input[0] == 0xFE and self.input[1] == 0xFF) {
+            bom = .utf16be;
+        } else if (std.mem.startsWith(u8, self.input, "\xEF\xBB\xBF")) {
+            bom = .utf8;
         }
 
+        switch (bom) {
+            .utf16le, .utf16be => {
+                const endian: std.builtin.Endian = if (bom == .utf16le) .little else .big;
+                const raw = self.input[2..];
+                if (raw.len == 0) {
+                    self.input = "";
+                    self.pos = 0;
+                } else {
+                    const utf8_buf = try encoding.transcodeUtf16(
+                        self.allocator,
+                        raw,
+                        endian,
+                        self.options.max_input_bytes,
+                        self.options.io,
+                    );
+                    self.owned_utf8 = utf8_buf;
+                    self.input = utf8_buf;
+                    self.pos = 0;
+                }
+
+                try self.maybeParseXmlDecl();
+                if (self.xml_decl) |decl| {
+                    if (decl.encoding) |enc| {
+                        const ok = std.ascii.eqlIgnoreCase(enc, "UTF-16") or
+                            (bom == .utf16le and std.ascii.eqlIgnoreCase(enc, "UTF-16LE")) or
+                            (bom == .utf16be and std.ascii.eqlIgnoreCase(enc, "UTF-16BE"));
+                        if (!ok) return error.UnsupportedEncoding;
+                    }
+                }
+            },
+            .none, .utf8 => {
+                if (std.mem.indexOfScalar(u8, self.input, 0) != null) return error.NullByte;
+                if (bom == .utf8) self.pos = 3;
+
+                try self.maybeParseXmlDecl();
+                if (self.xml_decl) |decl| {
+                    if (decl.encoding) |enc| {
+                        try self.applyDeclaredEncoding(enc);
+                    }
+                }
+            },
+        }
+
+        self.state = .prolog;
+    }
+
+    fn maybeParseXmlDecl(self: *Parser) Error!void {
         // Optional XML declaration MUST appear immediately at document start (after optional BOM).
         if (self.pos + 5 <= self.input.len and std.ascii.startsWithIgnoreCase(self.input[self.pos..], "<?xml")) {
             if (self.pos + 5 == self.input.len) return error.InvalidXmlDeclaration;
@@ -422,14 +520,72 @@ pub const Parser = struct {
                 try self.parseXmlDecl();
             }
         }
+    }
 
-        self.state = .prolog;
+    fn applyDeclaredEncoding(self: *Parser, enc: []const u8) Error!void {
+        if (std.ascii.eqlIgnoreCase(enc, "UTF-8")) {
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(enc, "US-ASCII") or std.ascii.eqlIgnoreCase(enc, "ASCII")) {
+            self.ascii_only = true;
+            try encoding.validateAscii(self.input[self.pos..], self.options.io);
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(enc, "ISO-8859-1")) {
+            const rest = self.input[self.pos..];
+            if (rest.len == 0) {
+                self.input = "";
+                self.pos = 0;
+                return;
+            }
+            const utf8_buf = try encoding.transcodeLatin1(
+                self.allocator,
+                rest,
+                self.options.max_input_bytes,
+                self.options.io,
+            );
+            self.owned_utf8 = utf8_buf;
+            self.input = utf8_buf;
+            self.pos = 0;
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(enc, "UTF-16") or
+            std.ascii.eqlIgnoreCase(enc, "UTF-16LE") or
+            std.ascii.eqlIgnoreCase(enc, "UTF-16BE"))
+        {
+            return error.UnsupportedEncoding;
+        }
+
+        const resolver = self.options.encoding_resolver orelse return error.UnsupportedEncoding;
+        switch (resolver.resolve(resolver.context, enc)) {
+            .unknown => return error.UnknownEncoding,
+            .unsupported => return error.UnsupportedEncoding,
+            .single_byte => |map| {
+                if (!encoding.isXmlAsciiCompatible(map)) return error.UnsupportedEncoding;
+                const rest = self.input[self.pos..];
+                if (rest.len == 0) {
+                    self.input = "";
+                    self.pos = 0;
+                    return;
+                }
+                const utf8_buf = try encoding.transcodeSingleByte(
+                    self.allocator,
+                    rest,
+                    map,
+                    self.options.max_input_bytes,
+                    self.options.io,
+                );
+                self.owned_utf8 = utf8_buf;
+                self.input = utf8_buf;
+                self.pos = 0;
+            },
+        }
     }
 
     fn parseXmlDecl(self: *Parser) Error!void {
         // Starts at "<?xml" followed by whitespace.
         self.pos += 5;
-        if (!self.skipWhitespace()) return error.InvalidXmlDeclaration;
+        if (!try self.skipWhitespace()) return error.InvalidXmlDeclaration;
 
         // Required: version = '1.' [0-9]+
         if (!std.mem.startsWith(u8, self.input[self.pos..], "version")) return error.InvalidXmlDeclaration;
@@ -440,10 +596,10 @@ pub const Parser = struct {
             if (c < '0' or c > '9') return error.InvalidXmlDeclaration;
         }
 
-        var encoding: ?[]const u8 = null;
+        var declared_encoding: ?[]const u8 = null;
         var standalone: ?bool = null;
 
-        var had_ws = self.skipWhitespace();
+        var had_ws = try self.skipWhitespace();
         if (self.consumeStr("?>")) {
             self.xml_decl = .{ .version = version };
             return;
@@ -458,12 +614,11 @@ pub const Parser = struct {
             for (enc[1..]) |c| {
                 if (!chars.isEncNameChar(c)) return error.InvalidXmlDeclaration;
             }
-            if (!isSupportedEncoding(enc)) return error.UnsupportedEncoding;
-            encoding = enc;
+            declared_encoding = enc;
 
-            had_ws = self.skipWhitespace();
+            had_ws = try self.skipWhitespace();
             if (self.consumeStr("?>")) {
-                self.xml_decl = .{ .version = version, .encoding = encoding };
+                self.xml_decl = .{ .version = version, .encoding = declared_encoding };
                 return;
             }
             if (!had_ws) return error.InvalidXmlDeclaration;
@@ -480,9 +635,9 @@ pub const Parser = struct {
             } else {
                 return error.InvalidXmlDeclaration;
             }
-            _ = self.skipWhitespace();
+            _ = try self.skipWhitespace();
             if (!self.consumeStr("?>")) return error.InvalidXmlDeclaration;
-            self.xml_decl = .{ .version = version, .encoding = encoding, .standalone = standalone };
+            self.xml_decl = .{ .version = version, .encoding = declared_encoding, .standalone = standalone };
             return;
         }
 
@@ -490,29 +645,24 @@ pub const Parser = struct {
     }
 
     fn parseDeclAttrValue(self: *Parser) Error![]const u8 {
-        _ = self.skipWhitespace();
+        _ = try self.skipWhitespace();
         if (self.pos >= self.input.len or self.input[self.pos] != '=') return error.InvalidXmlDeclaration;
         self.pos += 1;
-        _ = self.skipWhitespace();
+        _ = try self.skipWhitespace();
         if (self.pos >= self.input.len) return error.InvalidXmlDeclaration;
         const quote = self.input[self.pos];
         if (quote != '"' and quote != '\'') return error.InvalidXmlDeclaration;
         self.pos += 1;
         const start = self.pos;
         while (self.pos < self.input.len and self.input[self.pos] != quote) {
-            const ch = try chars.decodeXmlChar(self.input, self.pos);
+            try self.tickCancel();
+            const ch = try self.decodeChar(self.pos);
             self.pos += ch.len;
         }
         if (self.pos >= self.input.len) return error.InvalidXmlDeclaration;
         const value = self.input[start..self.pos];
         self.pos += 1; // closing quote
         return value;
-    }
-
-    fn isSupportedEncoding(enc: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(enc, "UTF-8") or
-            std.ascii.eqlIgnoreCase(enc, "US-ASCII") or
-            std.ascii.eqlIgnoreCase(enc, "ASCII");
     }
 
     fn parseProcessingInstruction(self: *Parser) Error!void {
@@ -526,16 +676,17 @@ pub const Parser = struct {
             return error.InvalidXmlDeclaration;
         }
         if (self.consumeStr("?>")) return;
-        if (!self.skipWhitespace()) {
+        if (!try self.skipWhitespace()) {
             if (self.pos >= self.input.len) return error.UnterminatedProcessingInstruction;
             return error.InvalidProcessingInstruction;
         }
         while (self.pos < self.input.len) {
+            try self.tickCancel();
             if (self.input[self.pos] == '?' and self.pos + 1 < self.input.len and self.input[self.pos + 1] == '>') {
                 self.pos += 2;
                 return;
             }
-            const ch = try chars.decodeXmlChar(self.input, self.pos);
+            const ch = try self.decodeChar(self.pos);
             self.pos += ch.len;
         }
         return error.UnterminatedProcessingInstruction;
@@ -565,6 +716,7 @@ pub const Parser = struct {
         // Consume "<!--"
         self.pos += 4;
         while (self.pos < self.input.len) {
+            try self.tickCancel();
             if (self.input[self.pos] == '-' and self.pos + 1 < self.input.len and self.input[self.pos + 1] == '-') {
                 if (self.pos + 2 < self.input.len and self.input[self.pos + 2] == '>') {
                     self.pos += 3;
@@ -572,7 +724,7 @@ pub const Parser = struct {
                 }
                 return error.InvalidComment;
             }
-            const ch = try chars.decodeXmlChar(self.input, self.pos);
+            const ch = try self.decodeChar(self.pos);
             self.pos += ch.len;
         }
         return error.UnterminatedComment;
@@ -585,6 +737,7 @@ pub const Parser = struct {
 
         // Fast zero-copy path when no CR normalization is needed.
         while (self.pos < self.input.len) {
+            try self.tickCancel();
             const b = self.input[self.pos];
             if (b == ']' and self.pos + 2 < self.input.len and self.input[self.pos + 1] == ']' and self.input[self.pos + 2] == '>') {
                 const slice = self.input[start..self.pos];
@@ -595,7 +748,7 @@ pub const Parser = struct {
                 try self.text_buf.appendSlice(self.allocator, self.input[start..self.pos]);
                 return try self.parseCdataBuffered();
             }
-            const ch = try chars.decodeXmlChar(self.input, self.pos);
+            const ch = try self.decodeChar(self.pos);
             self.pos += ch.len;
         }
         return error.UnterminatedCdata;
@@ -603,6 +756,7 @@ pub const Parser = struct {
 
     fn parseCdataBuffered(self: *Parser) Error![]const u8 {
         while (self.pos < self.input.len) {
+            try self.tickCancel();
             const b = self.input[self.pos];
             if (b == ']' and self.pos + 2 < self.input.len and self.input[self.pos + 1] == ']' and self.input[self.pos + 2] == '>') {
                 self.pos += 3;
@@ -614,7 +768,7 @@ pub const Parser = struct {
                 try self.text_buf.append(self.allocator, '\n');
                 continue;
             }
-            const ch = try chars.decodeXmlChar(self.input, self.pos);
+            const ch = try self.decodeChar(self.pos);
             try self.text_buf.appendSlice(self.allocator, self.input[self.pos .. self.pos + ch.len]);
             self.pos += ch.len;
         }
@@ -626,6 +780,7 @@ pub const Parser = struct {
 
         // Fast zero-copy path when no '&' entity decoding or '\r' normalization is needed.
         while (self.pos < self.input.len) {
+            try self.tickCancel();
             const b = self.input[self.pos];
             if (b == '<') break;
             if (b == '&' or b == '\r') {
@@ -635,7 +790,7 @@ pub const Parser = struct {
             if (b == ']' and self.pos + 2 < self.input.len and self.input[self.pos + 1] == ']' and self.input[self.pos + 2] == '>') {
                 return error.InvalidCharacterData;
             }
-            const ch = try chars.decodeXmlChar(self.input, self.pos);
+            const ch = try self.decodeChar(self.pos);
             self.pos += ch.len;
         }
         return self.input[start..self.pos];
@@ -643,6 +798,7 @@ pub const Parser = struct {
 
     fn parseTextBuffered(self: *Parser) Error![]const u8 {
         while (self.pos < self.input.len) {
+            try self.tickCancel();
             const b = self.input[self.pos];
             if (b == '<') break;
             if (b == '&') {
@@ -659,7 +815,7 @@ pub const Parser = struct {
             if (b == ']' and self.pos + 2 < self.input.len and self.input[self.pos + 1] == ']' and self.input[self.pos + 2] == '>') {
                 return error.InvalidCharacterData;
             }
-            const ch = try chars.decodeXmlChar(self.input, self.pos);
+            const ch = try self.decodeChar(self.pos);
             try self.text_buf.appendSlice(self.allocator, self.input[self.pos .. self.pos + ch.len]);
             self.pos += ch.len;
         }
@@ -676,7 +832,8 @@ pub const Parser = struct {
 
         // Parse attributes up to '>' or '/>'.
         while (true) {
-            const had_ws = self.skipWhitespace();
+            try self.tickCancel();
+            const had_ws = try self.skipWhitespace();
             if (self.pos >= self.input.len) return error.UnexpectedEof;
             if (self.input[self.pos] == '>') {
                 self.pos += 1;
@@ -703,11 +860,11 @@ pub const Parser = struct {
                 }
             }
 
-            _ = self.skipWhitespace();
+            _ = try self.skipWhitespace();
             if (self.pos >= self.input.len) return error.UnexpectedEof;
             if (self.input[self.pos] != '=') return error.InvalidAttribute;
             self.pos += 1;
-            _ = self.skipWhitespace();
+            _ = try self.skipWhitespace();
 
             const val_ref = try self.parseAttrValue();
             const is_xmlns = (attr_qname.prefix == null and std.mem.eql(u8, attr_qname.local, "xmlns")) or
@@ -855,7 +1012,7 @@ pub const Parser = struct {
         // Consume "</"
         self.pos += 2;
         const end_qname = try self.parseQName();
-        _ = self.skipWhitespace();
+        _ = try self.skipWhitespace();
         if (self.pos >= self.input.len) return error.UnexpectedEof;
         if (self.input[self.pos] != '>') return error.InvalidTag;
         self.pos += 1;
@@ -902,6 +1059,7 @@ pub const Parser = struct {
         const start = self.pos;
         // Fast zero-copy path when no '&' or whitespace normalization is needed.
         while (self.pos < self.input.len) {
+            try self.tickCancel();
             const b = self.input[self.pos];
             if (b == quote) {
                 const len = self.pos - start;
@@ -914,7 +1072,7 @@ pub const Parser = struct {
                 try self.attr_value_buf.appendSlice(self.allocator, self.input[start..self.pos]);
                 return try self.parseAttrValueBuffered(quote, buf_start);
             }
-            const ch = try chars.decodeXmlChar(self.input, self.pos);
+            const ch = try self.decodeChar(self.pos);
             self.pos += ch.len;
         }
         return error.UnexpectedEof;
@@ -922,6 +1080,7 @@ pub const Parser = struct {
 
     fn parseAttrValueBuffered(self: *Parser, quote: u8, buf_start: usize) Error!ValueRef {
         while (self.pos < self.input.len) {
+            try self.tickCancel();
             const b = self.input[self.pos];
             if (b == quote) {
                 self.pos += 1;
@@ -949,7 +1108,7 @@ pub const Parser = struct {
                 try self.attr_value_buf.append(self.allocator, ' ');
                 continue;
             }
-            const ch = try chars.decodeXmlChar(self.input, self.pos);
+            const ch = try self.decodeChar(self.pos);
             try self.attr_value_buf.appendSlice(self.allocator, self.input[self.pos .. self.pos + ch.len]);
             self.pos += ch.len;
         }
@@ -968,6 +1127,7 @@ pub const Parser = struct {
             if (self.input[self.pos] == 'x') {
                 self.pos += 1;
                 while (self.pos < self.input.len and self.input[self.pos] != ';') : (self.pos += 1) {
+                    try self.tickCancel();
                     const digit: u32 = switch (self.input[self.pos]) {
                         '0'...'9' => |c| c - '0',
                         'a'...'f' => |c| c - 'a' + 10,
@@ -981,6 +1141,7 @@ pub const Parser = struct {
                 }
             } else {
                 while (self.pos < self.input.len and self.input[self.pos] != ';') : (self.pos += 1) {
+                    try self.tickCancel();
                     const c = self.input[self.pos];
                     if (c < '0' or c > '9') return error.InvalidCharacterReference;
                     has_digits = true;
@@ -1009,13 +1170,14 @@ pub const Parser = struct {
         const allow_colon = !self.options.strict_namespaces;
         const entity_limit = @max(self.options.max_name_bytes, 4);
         const name_start = self.pos;
-        const first = try chars.decodeXmlChar(self.input, self.pos);
+        const first = try self.decodeChar(self.pos);
         if (!chars.isNameStartChar(first.cp, allow_colon)) return error.InvalidEntityReference;
         self.pos += first.len;
         if (self.pos - name_start > entity_limit) return error.NameTooLong;
 
         while (self.pos < self.input.len and self.input[self.pos] != ';') {
-            const ch = try chars.decodeXmlChar(self.input, self.pos);
+            try self.tickCancel();
+            const ch = try self.decodeChar(self.pos);
             if (!chars.isNameChar(ch.cp, allow_colon)) return error.InvalidEntityReference;
             self.pos += ch.len;
             if (self.pos - name_start > entity_limit) return error.NameTooLong;
@@ -1045,19 +1207,20 @@ pub const Parser = struct {
     fn parseName(self: *Parser, allow_colon: bool) Error![]const u8 {
         if (self.pos >= self.input.len) return error.UnexpectedEof;
         const start = self.pos;
-        const first = try chars.decodeXmlChar(self.input, self.pos);
+        const first = try self.decodeChar(self.pos);
         if (!chars.isNameStartChar(first.cp, allow_colon)) return error.InvalidName;
         self.pos += first.len;
         if (self.pos - start > self.options.max_name_bytes) return error.NameTooLong;
 
         while (self.pos < self.input.len) {
+            try self.tickCancel();
             const b = self.input[self.pos];
             if (b < 0x80) {
                 if (!chars.isNameChar(b, allow_colon)) break;
                 self.pos += 1;
                 if (self.pos - start > self.options.max_name_bytes) return error.NameTooLong;
             } else {
-                const ch = try chars.decodeXmlChar(self.input, self.pos);
+                const ch = try self.decodeChar(self.pos);
                 if (!chars.isNameChar(ch.cp, allow_colon)) break;
                 self.pos += ch.len;
                 if (self.pos - start > self.options.max_name_bytes) return error.NameTooLong;
@@ -1076,7 +1239,7 @@ pub const Parser = struct {
             if (first_colon == 0 or first_colon + 1 >= raw.len) return error.InvalidName;
             if (std.mem.indexOfScalarPos(u8, raw, first_colon + 1, ':') != null) return error.InvalidName;
             const local = raw[first_colon + 1 ..];
-            const local_first = try chars.decodeXmlChar(local, 0);
+            const local_first = try self.decodeCharSlice(local, 0);
             if (!chars.isNameStartChar(local_first.cp, false)) return error.InvalidName;
             return .{
                 .raw = raw,
@@ -1089,7 +1252,7 @@ pub const Parser = struct {
             std.mem.indexOfScalarPos(u8, raw, first_colon + 1, ':') == null)
         {
             const local = raw[first_colon + 1 ..];
-            const local_first = try chars.decodeXmlChar(local, 0);
+            const local_first = try self.decodeCharSlice(local, 0);
             if (chars.isNameStartChar(local_first.cp, false)) {
                 return .{
                     .raw = raw,
@@ -1153,9 +1316,10 @@ pub const Parser = struct {
         };
     }
 
-    fn skipWhitespace(self: *Parser) bool {
+    fn skipWhitespace(self: *Parser) Error!bool {
         const start = self.pos;
         while (self.pos < self.input.len and chars.isWhitespace(self.input[self.pos])) {
+            try self.tickCancel();
             self.pos += 1;
         }
         return self.pos > start;

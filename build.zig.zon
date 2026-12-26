@@ -1,6 +1,6 @@
 .{
     .name = .zig_xml,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0x8c46bb5133d1d47f,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
